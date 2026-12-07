@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { collection, getDocs, doc, updateDoc, collectionGroup } from 'firebase/firestore';
+import { collection, getDocs, getDoc, doc, updateDoc, collectionGroup } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import mqtt from 'mqtt';
 
@@ -85,13 +85,43 @@ export async function GET(request: Request) {
           continue;
         }
 
-        // 5. Se o horário for o exato, conecta no MQTT e manda o sinal
+        // 5. Resolver interruptores diretos + interruptores dos grupos vinculados (dinâmico)
+        const resolvedRelayIds = new Set<number>(
+          Array.isArray(schedule.relayIds) ? schedule.relayIds : []
+        );
+
+        if (Array.isArray(schedule.groupIds) && schedule.groupIds.length > 0) {
+          for (const groupId of schedule.groupIds) {
+            try {
+              const groupSnap = await getDoc(doc(db, 'boxes', deviceId, 'groups', groupId));
+              if (groupSnap.exists()) {
+                const groupData = groupSnap.data();
+                if (Array.isArray(groupData.relayIds)) {
+                  groupData.relayIds.forEach((rid: number) => resolvedRelayIds.add(rid));
+                }
+              }
+            } catch (groupErr) {
+              console.warn(`Erro ao ler grupo ${groupId} da caixa ${deviceId}:`, groupErr);
+            }
+          }
+        }
+
+        const targetRelayIds = Array.from(resolvedRelayIds).sort((a, b) => a - b);
+        debugInfo.resolvedRelayIds = targetRelayIds;
+
+        if (targetRelayIds.length === 0) {
+          debugInfo.skipReason = 'no_target_relays';
+          debugSchedules.push(debugInfo);
+          continue;
+        }
+
+        // 6. Se o horário for o exato, conecta no MQTT e manda o sinal
         const mqttUrl = process.env.NEXT_PUBLIC_MQTT_URL;
         const mqttUser = process.env.NEXT_PUBLIC_MQTT_USER;
         const mqttPass = process.env.NEXT_PUBLIC_MQTT_PASS;
 
         if (mqttUrl) {
-          await new Promise<void>((resolve, reject) => {
+          await new Promise<void>((resolve) => {
             const client = mqtt.connect(mqttUrl, {
               clientId: `cron_dash_${Math.random().toString(16).substring(2, 10)}`,
               username: mqttUser,
@@ -100,9 +130,10 @@ export async function GET(request: Request) {
             });
 
             client.on('connect', async () => {
-              // Envia todos os comandos e aguarda a confirmação de envio (QoS 1)
-              const publishPromises = schedule.relayIds.map((relayId: number) => {
-                return new Promise<void>((pubResolve) => {
+              // Envia os comandos com pequeno espaçamento (80ms) para não sobrecarregar o buffer MQTT da ESP32
+              for (let i = 0; i < targetRelayIds.length; i++) {
+                const relayId = targetRelayIds[i];
+                await new Promise<void>((pubResolve) => {
                   const payload = { 
                     id: relayId, 
                     action: schedule.action, 
@@ -112,11 +143,12 @@ export async function GET(request: Request) {
                     pubResolve();
                   });
                 });
-              });
+                if (i < targetRelayIds.length - 1) {
+                  await new Promise((r) => setTimeout(r, 80));
+                }
+              }
               
-              await Promise.all(publishPromises);
-              
-              // 6. Atualizar a flag lastExecuted no Firebase
+              // 7. Atualizar a flag lastExecuted no Firebase
               try {
                 await updateDoc(doc(db, 'boxes', deviceId, 'schedules', scheduleDoc.id), {
                   lastExecuted: execKey

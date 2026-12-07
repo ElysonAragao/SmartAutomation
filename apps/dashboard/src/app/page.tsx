@@ -14,10 +14,13 @@ import {
   X,
   Check,
   Power,
-  Key
+  Key,
+  Layers,
+  Tag
 } from 'lucide-react';
 import mqtt from 'mqtt';
 import { RelayCard } from '@/components/RelayCard';
+import { GroupCard, RelayGroup, GroupTimer } from '@/components/GroupCard';
 import { db, auth, firebaseConfig } from '@/lib/firebase';
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged, User, createUserWithEmailAndPassword, getAuth as getFirebaseAuth, sendPasswordResetEmail, updatePassword } from 'firebase/auth';
 import { initializeApp, getApps } from 'firebase/app';
@@ -41,6 +44,7 @@ interface Schedule {
   time: string;
   action: 'on' | 'off';
   relayIds: number[];
+  groupIds?: string[];
   enabled: boolean;
 }
 
@@ -64,6 +68,22 @@ export default function Dashboard() {
   const [loadingRelayId, setLoadingRelayId] = useState<number | null>(null);
   const [deviceId, setDeviceId] = useState('');
   const [deviceIp, setDeviceIp] = useState('...');
+  const [boxDescriptions, setBoxDescriptions] = useState<Record<string, string>>({});
+
+  // Groups State
+  const [groups, setGroups] = useState<RelayGroup[]>([]);
+  const [loadingGroupId, setLoadingGroupId] = useState<string | null>(null);
+  const [activeGroupTimers, setActiveGroupTimers] = useState<Record<string, GroupTimer>>({});
+  const [showGroupModal, setShowGroupModal] = useState(false);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [groupNameInput, setGroupNameInput] = useState('');
+  const [groupRelaysInput, setGroupRelaysInput] = useState<number[]>([]);
+  const [isSavingGroup, setIsSavingGroup] = useState(false);
+  const groupsRef = React.useRef<RelayGroup[]>([]);
+
+  useEffect(() => {
+    groupsRef.current = groups;
+  }, [groups]);
 
   // Auth & Profile State
   const [user, setUser] = useState<User | null>(null);
@@ -158,6 +178,7 @@ export default function Dashboard() {
   const [scheduleAction, setScheduleAction] = useState<'on' | 'off'>('on');
   const [scheduleDays, setScheduleDays] = useState<number[]>([]);
   const [scheduleRelays, setScheduleRelays] = useState<number[]>([]);
+  const [scheduleGroups, setScheduleGroups] = useState<string[]>([]);
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [isAddingSchedule, setIsAddingSchedule] = useState(false);
 
@@ -436,8 +457,93 @@ export default function Dashboard() {
         setSchedules(data);
       });
       return () => unsubscribe();
+    } else {
+      setSchedules([]);
     }
-  }, [deviceId]);
+  }, [deviceId, user]);
+
+  // Listen to box descriptions for all boxes the user has access to
+  useEffect(() => {
+    if (!db || !user || userBoxes.length === 0) {
+      setBoxDescriptions({});
+      return;
+    }
+
+    const unsubscribes = userBoxes.map((boxId) =>
+      onSnapshot(doc(db, 'boxes', boxId), (docSnap) => {
+        const desc = docSnap.exists() ? (docSnap.data().description || '') : '';
+        setBoxDescriptions((prev) => {
+          if (prev[boxId] === desc) return prev;
+          return { ...prev, [boxId]: desc };
+        });
+      })
+    );
+
+    return () => {
+      unsubscribes.forEach((unsub) => unsub());
+    };
+  }, [user, userBoxes]);
+
+  // Listen to groups for the selected box
+  useEffect(() => {
+    setActiveGroupTimers({});
+    if (db && deviceId && user) {
+      const groupsRef = collection(db, 'boxes', deviceId, 'groups');
+      const unsubscribe = onSnapshot(groupsRef, (snapshot) => {
+        const data = snapshot.docs.map((d) => ({
+          id: d.id,
+          ...d.data()
+        })) as RelayGroup[];
+        data.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.name.localeCompare(b.name));
+        setGroups(data);
+      });
+      return () => unsubscribe();
+    } else {
+      setGroups([]);
+    }
+  }, [deviceId, user]);
+
+  // Group timers countdown interval
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setActiveGroupTimers((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.length === 0) return prev;
+
+        const next = { ...prev };
+        let changed = false;
+
+        keys.forEach((groupId) => {
+          const timer = next[groupId];
+          if (!timer) return;
+
+          if (timer.timeLeft <= 1) {
+            delete next[groupId];
+            changed = true;
+
+            const group = groupsRef.current.find((g) => g.id === groupId);
+            if (group) {
+              if (timer.type === 'delay_on') {
+                handleToggleGroup(group, true);
+              } else if (timer.type === 'on_for' || timer.type === 'delay_off') {
+                handleToggleGroup(group, false);
+              }
+            }
+          } else {
+            next[groupId] = {
+              ...timer,
+              timeLeft: timer.timeLeft - 1
+            };
+            changed = true;
+          }
+        });
+
+        return changed ? next : prev;
+      });
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [mqttClient, deviceId, isBrokerConnected]);
 
   useEffect(() => {
     const interval = setInterval(() => {
@@ -606,6 +712,197 @@ export default function Dashboard() {
       }
     } catch (error) {
       console.warn("Erro ao salvar no Firestore:", error);
+    }
+  };
+
+  const handleSaveBoxDescription = async (targetBoxId: string, newDescription: string) => {
+    const trimmed = newDescription.trim();
+    setBoxDescriptions((prev) => ({ ...prev, [targetBoxId]: trimmed }));
+    try {
+      if (db && targetBoxId) {
+        await setDoc(doc(db, 'boxes', targetBoxId), { description: trimmed }, { merge: true });
+      }
+    } catch (error) {
+      console.warn('Erro ao salvar descrição da caixa no Firestore:', error);
+    }
+  };
+
+  const openCreateGroupModal = () => {
+    setEditingGroupId(null);
+    setGroupNameInput(`Grupo ${String(groups.length + 1).padStart(2, '0')}`);
+    setGroupRelaysInput([]);
+    setShowGroupModal(true);
+  };
+
+  const openEditGroupModal = (group: RelayGroup) => {
+    setEditingGroupId(group.id);
+    setGroupNameInput(group.name);
+    setGroupRelaysInput([...(group.relayIds || [])]);
+    setShowGroupModal(true);
+  };
+
+  const handleSaveGroup = async () => {
+    const trimmedName = groupNameInput.trim();
+    if (!trimmedName) {
+      alert('Informe um nome para o grupo.');
+      return;
+    }
+    if (groupRelaysInput.length === 0) {
+      alert('Selecione pelo menos um interruptor para o grupo.');
+      return;
+    }
+
+    const sortedRelays = Array.from(new Set(groupRelaysInput)).sort((a, b) => a - b);
+    setIsSavingGroup(true);
+
+    try {
+      if (db && deviceId) {
+        if (editingGroupId) {
+          const docRef = doc(db, 'boxes', deviceId, 'groups', editingGroupId);
+          await setDoc(docRef, { name: trimmedName, relayIds: sortedRelays }, { merge: true });
+        } else {
+          const groupsRefCol = collection(db, 'boxes', deviceId, 'groups');
+          const docRef = doc(groupsRefCol);
+          await setDoc(docRef, {
+            id: docRef.id,
+            name: trimmedName,
+            relayIds: sortedRelays,
+            createdAt: Date.now()
+          });
+        }
+      } else {
+        if (editingGroupId) {
+          setGroups((prev) =>
+            prev.map((g) => (g.id === editingGroupId ? { ...g, name: trimmedName, relayIds: sortedRelays } : g))
+          );
+        } else {
+          const localId = `local_grp_${Math.random().toString(36).substring(2, 9)}`;
+          setGroups((prev) => [
+            ...prev,
+            { id: localId, name: trimmedName, relayIds: sortedRelays, createdAt: Date.now() }
+          ]);
+        }
+      }
+      setShowGroupModal(false);
+    } catch (error) {
+      console.warn('Erro ao salvar grupo no Firestore:', error);
+      alert('Erro ao salvar grupo. Tente novamente.');
+    } finally {
+      setIsSavingGroup(false);
+    }
+  };
+
+  const handleRenameGroup = async (groupId: string, newName: string) => {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    setGroups((prev) => prev.map((g) => (g.id === groupId ? { ...g, name: trimmed } : g)));
+    try {
+      if (db && deviceId) {
+        await setDoc(doc(db, 'boxes', deviceId, 'groups', groupId), { name: trimmed }, { merge: true });
+      }
+    } catch (error) {
+      console.warn('Erro ao renomear grupo no Firestore:', error);
+    }
+  };
+
+  const handleDeleteGroup = async (group: RelayGroup) => {
+    if (!window.confirm(`Deseja realmente excluir o grupo "${group.name}"?`)) return;
+    cancelGroupTimer(group.id);
+    try {
+      if (db && deviceId) {
+        await deleteDoc(doc(db, 'boxes', deviceId, 'groups', group.id));
+        // Remove referência desse grupo de eventuais programações vinculadas
+        const affectedSchedules = schedules.filter((s) => s.groupIds?.includes(group.id));
+        await Promise.all(
+          affectedSchedules.map((s) =>
+            updateDoc(doc(db, 'boxes', deviceId, 'schedules', s.id), {
+              groupIds: (s.groupIds || []).filter((gid) => gid !== group.id)
+            })
+          )
+        );
+      } else {
+        setGroups((prev) => prev.filter((g) => g.id !== group.id));
+      }
+    } catch (error) {
+      console.warn('Erro ao excluir grupo no Firestore:', error);
+    }
+  };
+
+  const handleToggleGroup = async (group: RelayGroup, newState: boolean) => {
+    if (!mqttClient || !group.relayIds || group.relayIds.length === 0) return;
+
+    if (!isBrokerConnected) {
+      const localIP = localStorage.getItem(`last_device_ip_${deviceId}`);
+      if (localIP) {
+        if (userRole === 'master' || canAccessIP) {
+          alert("Sem conexão com a nuvem. Abrindo painel de contingência na rede local...");
+          window.open(`http://${localIP}`, '_blank');
+        } else {
+          alert("Sem conexão com a nuvem e você não tem permissão para acesso local (IP).");
+        }
+      } else {
+        alert("O dispositivo está offline e não temos um IP local salvo para acesso direto.");
+      }
+      return;
+    }
+
+    setLoadingGroupId(group.id);
+    const uniqueRelayIds = Array.from(new Set(group.relayIds)).sort((a, b) => a - b);
+
+    uniqueRelayIds.forEach((relayId, index) => {
+      setTimeout(() => {
+        const payload = { id: relayId, action: newState ? 'on' : 'off', tempo: 0 };
+        mqttClient.publish(`esp32/${deviceId}/comando/rele`, JSON.stringify(payload));
+      }, index * 80);
+    });
+
+    const totalDelay = uniqueRelayIds.length * 80 + 400;
+    setTimeout(() => {
+      setRelays((prev) =>
+        prev.map((r) => (uniqueRelayIds.includes(r.id) ? { ...r, is_on: newState } : r))
+      );
+      setLoadingGroupId(null);
+    }, totalDelay);
+  };
+
+  const cancelGroupTimer = (groupId: string) => {
+    setActiveGroupTimers((prev) => {
+      const next = { ...prev };
+      delete next[groupId];
+      return next;
+    });
+  };
+
+  const startGroupTimer = (groupId: string, type: 'delay_on' | 'on_for' | 'delay_off', seconds: number) => {
+    const group = groups.find((g) => g.id === groupId);
+    if (!group || group.relayIds.length === 0) return;
+
+    cancelGroupTimer(groupId);
+
+    if (type === 'delay_on') {
+      setActiveGroupTimers((prev) => ({
+        ...prev,
+        [groupId]: { type, timeLeft: seconds, totalDuration: seconds }
+      }));
+    } else if (type === 'on_for') {
+      handleToggleGroup(group, false);
+      const waitMs = Math.max(350, group.relayIds.length * 80 + 150);
+      setTimeout(() => {
+        handleToggleGroup(group, true);
+      }, waitMs);
+      setActiveGroupTimers((prev) => ({
+        ...prev,
+        [groupId]: { type, timeLeft: seconds, totalDuration: seconds }
+      }));
+    } else if (type === 'delay_off') {
+      const anyOff = group.relayIds.some((rid) => !relays.find((r) => r.id === rid)?.is_on);
+      if (anyOff) {
+        handleToggleGroup(group, true);
+      }
+      setActiveGroupTimers((prev) => ({
+        ...prev,
+        [groupId]: { type, timeLeft: seconds, totalDuration: seconds }
+      }));
     }
   };
 
@@ -831,8 +1128,9 @@ export default function Dashboard() {
         <div className="flex-1 flex flex-col gap-8">
           <button className="p-3 text-indigo-500 bg-indigo-500/10 rounded-xl transition-colors"><Globe className="w-6 h-6" /></button>
           <button
-            onClick={() => { setScheduleRelays([]); setIsAddingSchedule(false); setShowScheduleModal(true); }}
+            onClick={() => { setScheduleRelays([]); setScheduleGroups([]); setEditingScheduleId(null); setIsAddingSchedule(false); setShowScheduleModal(true); }}
             className="p-3 text-slate-500 hover:text-indigo-400 transition-colors"
+            title="Programação Semanal"
           >
             <Calendar className="w-6 h-6" />
           </button>
@@ -862,25 +1160,53 @@ export default function Dashboard() {
             </div>
 
             <div className="flex flex-col gap-2">
-              <label className="text-[10px] text-slate-500 font-bold uppercase ml-1">Caixa Selecionada</label>
-              <div className="flex items-center gap-2">
+              <label className="text-[10px] text-slate-500 font-bold uppercase ml-1">Caixa Selecionada & Descrição</label>
+              <div className="flex flex-wrap items-center gap-2">
                 {userBoxes.length === 0 ? (
                   <div className="px-4 py-2.5 rounded-2xl bg-slate-900/50 border border-slate-800 text-sm font-bold text-slate-500">Nenhuma caixa vinculada</div>
                 ) : (
-                  <select
-                    value={deviceId}
-                    onChange={(e) => {
-                      setDeviceId(e.target.value);
-                      setIsDeviceOnline(false);
-                      setDeviceIp('...');
-                    }}
-                    className="px-4 py-2.5 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 text-sm font-bold text-indigo-400 outline-none appearance-none cursor-pointer pr-10"
-                    style={{ backgroundImage: 'url("data:image/svg+xml;charset=US-ASCII,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22292.4%22%20height%3D%22292.4%22%3E%3Cpath%20fill%3D%22%23818cf8%22%20d%3D%22M287%2069.4a17.6%2017.6%200%200%200-13-5.4H18.4c-5%200-9.3%201.8-12.9%205.4A17.6%2017.6%200%200%200%200%2082.2c0%205%201.8%209.3%205.4%2012.9l128%20127.9c3.6%203.6%207.8%205.4%2012.8%205.4s9.2-1.8%2012.8-5.4L287%2095c3.5-3.5%205.4-7.8%205.4-12.8%200-5-1.9-9.2-5.5-12.8z%22%2F%3E%3C%2Fsvg%3E")', backgroundRepeat: 'no-repeat', backgroundPosition: 'right 12px center', backgroundSize: '12px auto' }}
-                  >
-                    {userBoxes.map(box => (
-                      <option key={box} value={box} className="bg-slate-900 text-white">{box}</option>
-                    ))}
-                  </select>
+                  <>
+                    <select
+                      value={deviceId}
+                      onChange={(e) => {
+                        setDeviceId(e.target.value);
+                        setIsDeviceOnline(false);
+                        setDeviceIp('...');
+                      }}
+                      className="px-4 py-2.5 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 text-sm font-bold text-indigo-400 outline-none appearance-none cursor-pointer pr-10"
+                      style={{ backgroundImage: 'url("data:image/svg+xml;charset=US-ASCII,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22292.4%22%20height%3D%22292.4%22%3E%3Cpath%20fill%3D%22%23818cf8%22%20d%3D%22M287%2069.4a17.6%2017.6%200%200%200-13-5.4H18.4c-5%200-9.3%201.8-12.9%205.4A17.6%2017.6%200%200%200%200%2082.2c0%205%201.8%209.3%205.4%2012.9l128%20127.9c3.6%203.6%207.8%205.4%2012.8%205.4s9.2-1.8%2012.8-5.4L287%2095c3.5-3.5%205.4-7.8%205.4-12.8%200-5-1.9-9.2-5.5-12.8z%22%2F%3E%3C%2Fsvg%3E")', backgroundRepeat: 'no-repeat', backgroundPosition: 'right 12px center', backgroundSize: '12px auto' }}
+                    >
+                      {userBoxes.map(box => (
+                        <option key={box} value={box} className="bg-slate-900 text-white">
+                          {box}{boxDescriptions[box] ? ` — ${boxDescriptions[box]}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    {deviceId && (
+                      <div className="relative flex items-center">
+                        <Tag className="w-3.5 h-3.5 text-slate-500 absolute left-3.5 pointer-events-none" />
+                        <input
+                          key={`${deviceId}-${boxDescriptions[deviceId] ?? ''}`}
+                          type="text"
+                          defaultValue={boxDescriptions[deviceId] ?? ''}
+                          placeholder="Descrição da caixa..."
+                          title="Digite uma descrição para esta caixa (salva automaticamente ao sair ou apertar Enter)"
+                          onBlur={(e) => {
+                            const val = e.target.value.trim();
+                            if (val !== (boxDescriptions[deviceId] ?? '')) {
+                              handleSaveBoxDescription(deviceId, val);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              (e.target as HTMLInputElement).blur();
+                            }
+                          }}
+                          className="pl-9 pr-4 py-2.5 rounded-2xl bg-slate-900/60 border border-slate-800 hover:border-slate-700 focus:border-indigo-500 focus:bg-slate-900 text-sm font-bold text-white placeholder-slate-500 outline-none transition-all w-52 sm:w-64"
+                        />
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -942,13 +1268,101 @@ export default function Dashboard() {
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             <div className="lg:col-span-12">
-              <div className="flex flex-col sm:flex-row gap-4 mb-4">
+              <div className="flex flex-col sm:flex-row gap-4 mb-2">
                 <button onClick={() => handleSetAll(true)} className="flex-1 py-6 rounded-3xl bg-indigo-600 text-white font-black text-xl shadow-xl shadow-indigo-600/20 hover:bg-indigo-500 active:scale-95 transition-all">Ligar Geral</button>
                 <button onClick={() => handleSetAll(false)} className="flex-1 py-6 rounded-3xl bg-slate-900 text-rose-500 border border-rose-500/20 font-black text-xl hover:bg-rose-600 hover:text-white active:scale-95 transition-all">Desligar Geral</button>
               </div>
             </div>
 
+            {/* Groups Section */}
             <div className="lg:col-span-12">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-400">
+                    <Layers className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-extrabold text-white leading-tight">Grupos de Interruptores</h2>
+                    <p className="text-xs text-slate-500 font-medium">Acione ou programe vários interruptores juntos</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={openCreateGroupModal}
+                  className="px-4 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 active:scale-95 text-white font-bold text-xs uppercase tracking-wider shadow-lg shadow-indigo-600/20 transition-all flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" /> Novo Grupo
+                </button>
+              </div>
+
+              {groups.length === 0 ? (
+                <div className="p-6 rounded-3xl bg-slate-900/30 border border-dashed border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
+                  <div className="flex items-center gap-3 text-slate-400">
+                    <Layers className="w-5 h-5 text-slate-600 shrink-0" />
+                    <p className="text-sm font-medium">
+                      Nenhum grupo criado para <span className="text-indigo-400 font-bold">{deviceId}</span>. Crie um grupo para ligar, desligar ou programar vários interruptores com um clique.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openCreateGroupModal}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-indigo-600 text-slate-200 hover:text-white text-xs font-bold uppercase transition-all shrink-0"
+                  >
+                    + Criar Primeiro Grupo
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                  <AnimatePresence>
+                    {groups.map((group) => (
+                      <GroupCard
+                        key={group.id}
+                        group={group}
+                        relays={relays}
+                        onToggleGroup={handleToggleGroup}
+                        onRenameGroup={handleRenameGroup}
+                        onEditGroup={openEditGroupModal}
+                        onDeleteGroup={handleDeleteGroup}
+                        isLoading={loadingGroupId === group.id}
+                        activeTimer={activeGroupTimers[group.id]}
+                        onStartTimer={startGroupTimer}
+                        onCancelTimer={cancelGroupTimer}
+                        onOpenSchedule={(grp) => {
+                          setSelectedRelayForNewSchedule(null);
+                          setEditingScheduleId(null);
+                          setScheduleRelays([]);
+                          setScheduleGroups([grp.id]);
+                          setScheduleLabel(`Agendar ${grp.name}`);
+                          setScheduleTime('18:00');
+                          setScheduleAction('on');
+                          setScheduleDays([1, 2, 3, 4, 5]);
+                          setIsAddingSchedule(true);
+                          setShowScheduleModal(true);
+                        }}
+                      />
+                    ))}
+                  </AnimatePresence>
+                </div>
+              )}
+            </div>
+
+            <div className="lg:col-span-12">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-lg font-extrabold text-white">Interruptores Individuais</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScheduleRelays([]);
+                    setScheduleGroups([]);
+                    setEditingScheduleId(null);
+                    setIsAddingSchedule(false);
+                    setShowScheduleModal(true);
+                  }}
+                  className="md:hidden px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-indigo-400 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Calendar className="w-4 h-4" /> Programações
+                </button>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
                 <AnimatePresence>
                   {relays.map((relay) => (
@@ -965,7 +1379,9 @@ export default function Dashboard() {
                       onCancelTimer={cancelTimer}
                       onOpenSchedule={(relayId) => {
                         setSelectedRelayForNewSchedule(relayId);
+                        setEditingScheduleId(null);
                         setScheduleRelays([relayId]);
+                        setScheduleGroups([]);
                         setScheduleLabel(`Agendar Relé ${relayId}`);
                         setScheduleTime('18:00');
                         setScheduleAction('on');
@@ -1029,8 +1445,41 @@ export default function Dashboard() {
                         ))}
                       </div>
                     </div>
+                    {groups.length > 0 && (
+                      <div>
+                        <label className="block text-xs font-extrabold uppercase tracking-wide text-slate-400 mb-2 flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5 text-indigo-400" /> Grupos Vinculados
+                        </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {groups.map((grp) => {
+                            const selected = scheduleGroups.includes(grp.id);
+                            return (
+                              <button
+                                key={grp.id}
+                                type="button"
+                                onClick={() =>
+                                  setScheduleGroups((prev) =>
+                                    prev.includes(grp.id) ? prev.filter((g) => g !== grp.id) : [...prev, grp.id]
+                                  )
+                                }
+                                className={`p-3 rounded-xl border text-left transition-all shadow-sm ${
+                                  selected
+                                    ? 'bg-indigo-500/20 border-indigo-500 text-white shadow-indigo-500/10'
+                                    : 'bg-slate-800/40 border-slate-700 text-slate-400 hover:bg-slate-800 hover:text-slate-300'
+                                }`}
+                              >
+                                <span className="text-xs font-extrabold truncate block">{grp.name}</span>
+                                <span className="text-[10px] font-mono text-slate-400 block mt-0.5">
+                                  Interruptores: {grp.relayIds.map((r) => `#${String(r).padStart(2, '0')}`).join(', ')}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                     <div>
-                      <label className="block text-xs font-extrabold uppercase tracking-wide text-slate-400 mb-2">Interruptores Vinculados</label>
+                      <label className="block text-xs font-extrabold uppercase tracking-wide text-slate-400 mb-2">Interruptores Individuais</label>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         {relays.map((relay) => (
                           <button key={relay.id} type="button" onClick={() => setScheduleRelays(prev => prev.includes(relay.id) ? prev.filter(r => r !== relay.id) : [...prev, relay.id])} className={`p-3 rounded-xl border text-left transition-all shadow-sm ${scheduleRelays.includes(relay.id) ? 'bg-indigo-500/20 border-indigo-500 text-white shadow-indigo-500/10' : 'bg-slate-800/40 border-slate-700 text-slate-400 hover:bg-slate-800 hover:text-slate-300'}`}>
@@ -1043,7 +1492,23 @@ export default function Dashboard() {
                     <div className="flex gap-3 pt-5 border-t border-slate-800">
                       <button type="button" onClick={() => setIsAddingSchedule(false)} className="flex-1 py-3 bg-slate-800 border border-slate-700 hover:bg-slate-700 hover:text-white text-slate-300 transition-all rounded-2xl text-xs font-extrabold uppercase">Voltar</button>
                       <button type="button" onClick={async () => {
-                        const sched = { label: scheduleLabel, time: scheduleTime, action: scheduleAction, days: scheduleDays, relayIds: scheduleRelays, enabled: true };
+                        if (scheduleDays.length === 0) {
+                          alert('Selecione pelo menos um dia da semana.');
+                          return;
+                        }
+                        if (scheduleRelays.length === 0 && scheduleGroups.length === 0) {
+                          alert('Selecione pelo menos um grupo ou interruptor.');
+                          return;
+                        }
+                        const sched = {
+                          label: scheduleLabel.trim() || 'Programação',
+                          time: scheduleTime,
+                          action: scheduleAction,
+                          days: scheduleDays,
+                          relayIds: scheduleRelays,
+                          groupIds: scheduleGroups,
+                          enabled: true
+                        };
                         await handleSaveSchedule(editingScheduleId ? { ...sched, id: editingScheduleId } : sched);
                         setIsAddingSchedule(false);
                       }} className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-2xl text-xs font-bold uppercase flex items-center justify-center gap-1.5"><Check className="w-4 h-4" /> Salvar</button>
@@ -1051,24 +1516,187 @@ export default function Dashboard() {
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {schedules.map((schedule) => (
-                      <div key={schedule.id} className="p-4 bg-slate-950/45 border border-slate-850 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded ${schedule.action === 'on' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}`}>{schedule.action}</span>
-                            <h4 className="text-sm font-bold text-white">{schedule.label}</h4>
+                    {schedules.map((schedule) => {
+                      const dayNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+                      const linkedGroups = (schedule.groupIds || [])
+                        .map((gid) => groups.find((g) => g.id === gid))
+                        .filter((g): g is RelayGroup => Boolean(g));
+                      return (
+                        <div key={schedule.id} className="p-4 bg-slate-950/60 border border-slate-800 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded ${schedule.action === 'on' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}`}>
+                                {schedule.action === 'on' ? 'Ligar' : 'Desligar'}
+                              </span>
+                              <span className="text-xs font-mono font-bold text-indigo-400">{schedule.time}</span>
+                              <h4 className="text-sm font-bold text-white">{schedule.label}</h4>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                              <span className="text-slate-500 font-bold">
+                                {(schedule.days || []).map((d) => dayNames[d]).join(', ')}
+                              </span>
+                              {linkedGroups.map((g) => (
+                                <span key={g.id} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-bold">
+                                  <Layers className="w-2.5 h-2.5" /> {g.name}
+                                </span>
+                              ))}
+                              {(schedule.relayIds || []).map((rid) => (
+                                <span key={rid} className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono font-bold">
+                                  #{String(rid).padStart(2, '0')}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0">
+                            <input type="checkbox" checked={schedule.enabled} onChange={() => handleToggleSchedule(schedule.id, !schedule.enabled)} className="cursor-pointer" />
+                            <button onClick={() => {
+                              setEditingScheduleId(schedule.id);
+                              setScheduleLabel(schedule.label);
+                              setScheduleTime(schedule.time);
+                              setScheduleAction(schedule.action);
+                              setScheduleDays(schedule.days || []);
+                              setScheduleRelays(schedule.relayIds || []);
+                              setScheduleGroups(schedule.groupIds || []);
+                              setIsAddingSchedule(true);
+                            }} className="text-xs font-bold text-slate-400 hover:text-white">Editar</button>
+                            <button onClick={() => handleDeleteSchedule(schedule.id)} className="text-rose-500"><Trash2 className="w-4 h-4" /></button>
                           </div>
                         </div>
-                        <div className="flex items-center gap-3">
-                          <input type="checkbox" checked={schedule.enabled} onChange={() => handleToggleSchedule(schedule.id, !schedule.enabled)} className="cursor-pointer" />
-                          <button onClick={() => { setEditingScheduleId(schedule.id); setScheduleLabel(schedule.label); setScheduleTime(schedule.time); setScheduleAction(schedule.action); setScheduleDays(schedule.days); setScheduleRelays(schedule.relayIds); setIsAddingSchedule(true); }} className="text-xs font-bold text-slate-400 hover:text-white">Editar</button>
-                          <button onClick={() => handleDeleteSchedule(schedule.id)} className="text-rose-500"><Trash2 className="w-4 h-4" /></button>
-                        </div>
-                      </div>
-                    ))}
-                    <button onClick={() => { setIsAddingSchedule(true); setEditingScheduleId(null); }} className="w-full py-3 bg-indigo-600 rounded-2xl text-xs font-bold uppercase text-white"><Plus className="w-4 h-4 inline" /> Criar Novo</button>
+                      );
+                    })}
+                    {schedules.length === 0 && (
+                      <p className="text-center text-slate-500 text-sm py-6">Nenhuma programação cadastrada para esta caixa.</p>
+                    )}
+                    <button onClick={() => {
+                      setEditingScheduleId(null);
+                      setScheduleLabel('');
+                      setScheduleTime('18:00');
+                      setScheduleAction('on');
+                      setScheduleDays([1, 2, 3, 4, 5]);
+                      setScheduleRelays([]);
+                      setScheduleGroups([]);
+                      setIsAddingSchedule(true);
+                    }} className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 transition rounded-2xl text-xs font-bold uppercase text-white"><Plus className="w-4 h-4 inline" /> Criar Novo</button>
                   </div>
                 )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Group Create/Edit Modal */}
+      <AnimatePresence>
+        {showGroupModal && (
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 bg-black/75 backdrop-blur-md flex items-center justify-center z-50 p-4">
+            <motion.div initial={{ scale: 0.95, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95, y: 20 }} className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-xl shadow-2xl overflow-hidden max-h-[85vh] flex flex-col relative">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-indigo-500/20 text-indigo-400">
+                    <Layers className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-xl font-bold text-white">
+                      {editingGroupId ? 'Editar Grupo' : 'Novo Grupo'}
+                    </h2>
+                    <p className="text-[11px] text-slate-400 font-medium">
+                      Caixa: {deviceId}{boxDescriptions[deviceId] ? ` — ${boxDescriptions[deviceId]}` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowGroupModal(false)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:text-white hover:bg-slate-800 transition"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto space-y-5 pr-1">
+                <div>
+                  <label className="block text-xs font-extrabold uppercase tracking-wide text-slate-400 mb-1.5">
+                    Nome do Grupo
+                  </label>
+                  <input
+                    type="text"
+                    value={groupNameInput}
+                    onChange={(e) => setGroupNameInput(e.target.value)}
+                    placeholder="Ex: Grupo 01 - Iluminação Externa"
+                    className="w-full bg-slate-800/50 border border-slate-700 focus:border-indigo-500 focus:bg-slate-800 focus:outline-none rounded-xl px-4 py-3 text-sm text-white font-bold transition-all shadow-inner"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-xs font-extrabold uppercase tracking-wide text-slate-400">
+                      Selecione os Interruptores ({groupRelaysInput.length} selecionados)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGroupRelaysInput((prev) =>
+                          prev.length === relays.length ? [] : relays.map((r) => r.id)
+                        )
+                      }
+                      className="text-[11px] font-bold text-indigo-400 hover:text-indigo-300 transition-colors"
+                    >
+                      {groupRelaysInput.length === relays.length ? 'Desmarcar todos' : 'Selecionar todos'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {relays.map((relay) => {
+                      const isSelected = groupRelaysInput.includes(relay.id);
+                      return (
+                        <button
+                          key={relay.id}
+                          type="button"
+                          onClick={() =>
+                            setGroupRelaysInput((prev) =>
+                              prev.includes(relay.id)
+                                ? prev.filter((id) => id !== relay.id)
+                                : [...prev, relay.id]
+                            )
+                          }
+                          className={`p-3 rounded-xl border text-left transition-all relative ${
+                            isSelected
+                              ? 'bg-indigo-500/20 border-indigo-500 text-white shadow-sm shadow-indigo-500/15'
+                              : 'bg-slate-800/40 border-slate-700 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-[10px] font-mono font-bold text-slate-400">
+                              #{String(relay.id).padStart(2, '0')}
+                            </span>
+                            {isSelected && <Check className="w-3.5 h-3.5 text-indigo-400" />}
+                          </div>
+                          <span className="text-xs font-extrabold truncate block">
+                            {relay.label === '...' ? `Interruptor ${relay.id}` : relay.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex gap-3 pt-5 mt-5 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowGroupModal(false)}
+                  className="flex-1 py-3 bg-slate-800 border border-slate-700 hover:bg-slate-700 hover:text-white text-slate-300 transition-all rounded-2xl text-xs font-extrabold uppercase"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingGroup}
+                  onClick={handleSaveGroup}
+                  className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-2xl text-xs font-bold uppercase flex items-center justify-center gap-1.5 transition-all"
+                >
+                  <Check className="w-4 h-4" /> {isSavingGroup ? 'Salvando...' : 'Salvar Grupo'}
+                </button>
               </div>
             </motion.div>
           </motion.div>
